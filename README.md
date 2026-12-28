@@ -1,6 +1,6 @@
 <div align="center">
 
-# Omarchy Island
+# Tombolo
 
 **Your bar clock, alive.** A dynamic island for [Omarchy](https://omarchy.org), written in Rust.
 
@@ -16,6 +16,9 @@ At rest it is just your clock, exactly where the bar has it. When something
 happens it grows out of both sides, springs open when you click it, and splits
 in two when there are two things to show.
 
+> **tombolo** *(noun)*: a bar of sand that ties an island to the shore.
+> This one ties an island to your bar.
+
 ## Install
 
 You need Omarchy 4 with the bar at the top. Built and tested on 4.6.
@@ -26,7 +29,7 @@ omarchy plugin add https://github.com/DhrubaDC1/omarchy-island --yes
 ```
 
 That's it: nothing to configure, and it starts with your desktop. Change the
-volume to say hello.
+volume to say hello. The command it adds is `omarchy-island`.
 
 ## It belongs on the bar
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Dynamic island for the Omarchy bar
+Description=Tombolo, a dynamic island for the Omarchy bar
 PartOf=graphical-session.target
 After=graphical-session.target
 

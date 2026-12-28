@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "id": "io.github.dhrubadc1.omarchy-island",
-  "name": "Omarchy Island",
+  "name": "Tombolo",
   "version": "1.0.0",
   "author": "Dhruba Chakraborty",
-  "description": "A dynamic island that grows out of the bar clock: music, volume, recordings, reminders, and anything your scripts push",
+  "description": "A dynamic island for Omarchy that grows out of the bar clock: music, volume, recordings, reminders, and anything your scripts push",
   "homepage": "https://github.com/DhrubaDC1/omarchy-island",
   "license": "MIT",
   "kinds": ["panel", "bar-widget"],
@@ -14,7 +14,7 @@
     "barWidget": "plugin/BarWidget.qml"
   },
   "barWidget": {
-    "displayName": "Omarchy Island",
+    "displayName": "Tombolo",
     "description": "Room beside the clock for the island to grow into",
     "category": "Layout",
     "allowMultiple": true,

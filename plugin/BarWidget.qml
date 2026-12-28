@@ -68,8 +68,8 @@ BarWidget {
     visible: root.unfinished && root.side === "end"
     anchors.fill: parent
     bar: root.bar
-    text: "󰇚 Set up island"
-    tooltipText: "Finish installing Omarchy Island"
+    text: "󰇚 Set up Tombolo"
+    tooltipText: "Finish installing Tombolo"
     onPressed: function() {
       var script = decodeURIComponent(String(Qt.resolvedUrl("../install.sh")).replace(/^file:\/\//, ""))
       Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", Util.shellQuote(script)])
