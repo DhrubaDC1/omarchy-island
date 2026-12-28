@@ -1,0 +1,156 @@
+<div align="center">
+
+# Omarchy Island
+
+**Your bar clock, alive.** A dynamic island for [Omarchy](https://omarchy.org), written in Rust.
+
+[![CI](https://github.com/DhrubaDC1/omarchy-island/actions/workflows/ci.yml/badge.svg)](https://github.com/DhrubaDC1/omarchy-island/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/DhrubaDC1/omarchy-island)](https://github.com/DhrubaDC1/omarchy-island/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+![The island resting as a clock, then showing music, volume, a recording and a build from a script, in three themes](preview.gif)
+
+</div>
+
+At rest it is just your clock, exactly where the bar has it. When something
+happens it grows out of both sides, springs open when you click it, and splits
+in two when there are two things to show.
+
+## Install
+
+You need Omarchy 4 with the bar at the top. Built and tested on 4.6.
+
+```bash
+omarchy plugin add https://github.com/DhrubaDC1/omarchy-island --yes
+~/.config/omarchy/plugins/io.github.dhrubadc1.omarchy-island/install.sh
+```
+
+That's it: nothing to configure, and it starts with your desktop. Change the
+volume to say hello.
+
+## It belongs on the bar
+
+![Widgets beside the clock sliding aside as the island grows](docs/bar.png)
+
+- **It never covers your widgets.** The ones beside the clock slide aside as the
+  island grows, and slide back after.
+- **It wears your theme.** Colors, font, text size, clock format and "animations
+  off" all follow Omarchy, live. Light themes too.
+- **It uses what Omarchy has.** Your reminders, your recorder, your calendar, and
+  your volume and brightness keys, not copies of them.
+- **It stays out of the way.** It is a small process of its own, so if it ever
+  crashes your bar doesn't. On the author's desktop it used no measurable CPU at
+  rest and about 2% of one core with music playing.
+
+## What it shows
+
+| | On the pill | Click it for |
+|---|---|---|
+| 🎵 **Now playing** | Cover, and a waveform of the actual sound | Seek, previous, pause, next |
+| 🔊 **Volume, brightness, mic** | A level bar or message, over fullscreen windows too | |
+| 🔴 **Screen recording** | Time elapsed | Stop |
+| ⏰ **Reminders** | Counting down | Cancel |
+| 🎙️ **Dictation** | While Voxtype listens | Stop |
+| 🎧 **Bluetooth** | Name and battery as a device connects | |
+| 🟠 **Microphone in use** | An orange dot, whichever app it is | |
+| 🧩 **Your own scripts** | Icon and progress | Text and a button |
+
+Two at once? The second becomes a bubble. Click it to swap them. With nothing
+going on, clicking the island opens Omarchy's calendar.
+
+## Put anything in it
+
+One command, from any script, app or hook:
+
+```bash
+omarchy-island push build --icon 󰣪 --title "Building" --progress 40
+omarchy-island push build --icon 󰅙 --title "Build failed" --urgent --action "Log" xdg-open build.log
+omarchy-island clear build
+```
+
+Pushing to the same name updates it. `omarchy-island --help` has every option.
+
+<details>
+<summary><b>Know when Claude Code needs you</b></summary>
+
+Add this to `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "Notification": [{ "hooks": [{ "type": "command", "command": "omarchy-island push claude --icon 󰚩 --title 'Claude needs you'" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "omarchy-island push claude --icon 󰄬 --title 'Claude is done'" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "omarchy-island clear claude" }] }]
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><b>Open it from the keyboard</b></summary>
+
+Add this to `~/.config/hypr/bindings.lua`:
+
+```lua
+o.bind("SUPER + ALT + I", "Island", "omarchy-island toggle")
+```
+
+</details>
+
+## Update or remove
+
+```bash
+cd ~/.config/omarchy/plugins/io.github.dhrubadc1.omarchy-island
+
+omarchy plugin update io.github.dhrubadc1.omarchy-island && ./install.sh
+./uninstall.sh
+```
+
+Uninstalling gives Omarchy its own on-screen display back and takes the island
+out of your bar layout.
+
+<details>
+<summary><b>What the installer does</b></summary>
+
+- Downloads the release binary to `~/.local/bin` after checking it against the
+  SHA-256 in this repository. `./install.sh --build` builds it from source instead.
+- Adds a user service, `omarchy-island.service`.
+- Backs up `~/.config/omarchy/shell.json`, then adds the plugin on both sides of
+  the clock and lets it stand in for `omarchy.osd`.
+- Installs `gtk4-layer-shell` if it is missing, which asks for your password.
+
+Everything it does stays on your machine. The one thing it fetches is cover art,
+when a player gives a web address for it.
+
+</details>
+
+## Good to know
+
+- The bar has to be at the top, with the clock in its center.
+- Notifications stay in Omarchy's own popups, so you don't see each one twice.
+- Bluetooth and dictation are the least tested so far. Reports are very welcome.
+- Volume and brightness only show while the island is running. If they stop:
+  `systemctl --user status omarchy-island`
+
+## How it works
+
+About 2,000 lines of Rust and two small QML files. The Rust side draws one island
+per monitor with GTK 4, layer-shell and cairo, and waits on events: MPRIS, BlueZ,
+systemd, PipeWire and Hyprland. The QML side runs in the Omarchy shell, where it
+makes room on the bar and passes on the on-screen display.
+
+```bash
+cargo test
+./install.sh --build    # try your change on your own bar
+```
+
+`src/sources.rs` is where a new source goes, and `src/view.rs` is how things look
+and move. Issues and pull requests are welcome. For a visual bug, a screenshot
+and your theme's name help the most.
+
+If the island makes your bar nicer to look at, a ⭐ helps other people find it.
+
+## License
+
+[MIT](LICENSE). Not affiliated with Omarchy or Apple.

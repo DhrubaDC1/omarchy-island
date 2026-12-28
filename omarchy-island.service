@@ -1,0 +1,15 @@
+[Unit]
+Description=Dynamic island for the Omarchy bar
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+# Everything is drawn with cairo, so a GPU context would only cost memory.
+Environment=GSK_RENDERER=cairo
+ExecStart=%h/.local/bin/omarchy-island
+Restart=on-failure
+RestartSec=1
+Slice=app-graphical.slice
+
+[Install]
+WantedBy=graphical-session.target
