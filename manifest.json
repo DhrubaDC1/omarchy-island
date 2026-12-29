@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.dhrubadc1.omarchy-island",
   "name": "Tombolo",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "author": "Dhruba Chakraborty",
   "description": "A dynamic island for Omarchy that grows out of the bar clock: music, volume, recordings, reminders, and anything your scripts push",
   "homepage": "https://github.com/DhrubaDC1/omarchy-island",

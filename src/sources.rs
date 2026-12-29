@@ -15,7 +15,7 @@ const CONNECTIONS: usize = 32;
 const ACTIVITIES: usize = 32;
 /// How long a new connection has to say something.
 const FIRST_MESSAGE: Duration = Duration::from_secs(5);
-/// Rest after each message, so one connection sends at most 100 a second.
+/// Rest after each message or player read, so one program gets at most 100 a second.
 const MESSAGE_GAP: Duration = Duration::from_millis(10);
 const ART_BYTES: usize = 8_000_000;
 const ART_PIXELS: u64 = 4096 * 4096;
@@ -60,23 +60,50 @@ fn on_signal(bus: &gio::DBusConnection, sender: Option<&str>, signal: (&str, &st
     std::mem::forget(bus.subscribe_to_signal(sender, Some(signal.0), Some(signal.1), path, arg0, gio::DBusSignalFlags::NONE, heard));
 }
 
-/// Hears each line until the stream ends or sends one longer than `LINE_BYTES`, resting for `gap` after each.
-async fn lines(stream: &impl IsA<gio::InputStream>, gap: Duration, mut heard: impl FnMut(&str)) {
-    let mut pending = Vec::new();
-    while let Ok(bytes) = stream.read_bytes_future(4096, glib::Priority::DEFAULT).await
-        && !bytes.is_empty()
-    {
-        pending.extend_from_slice(&bytes);
-        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = pending.drain(..=end).collect();
-            heard(&String::from_utf8_lossy(&line[..end]));
-            if !gap.is_zero() {
-                glib::timeout_future(gap).await;
+/// Reads a stream line by line, until it ends or sends a line longer than `LINE_BYTES`.
+struct Lines {
+    stream: gio::InputStream,
+    pending: Vec<u8>,
+}
+
+impl Lines {
+    fn new(stream: &impl IsA<gio::InputStream>) -> Self {
+        Lines { stream: stream.clone().upcast(), pending: vec![] }
+    }
+
+    async fn next(&mut self) -> Option<String> {
+        loop {
+            if let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=end).collect();
+                return Some(String::from_utf8_lossy(&line[..end]).into_owned());
             }
+            if self.pending.len() > LINE_BYTES {
+                eprintln!("stopped reading: a line was longer than {LINE_BYTES} bytes");
+                return None;
+            }
+            let bytes = self.stream.read_bytes_future(4096, glib::Priority::DEFAULT).await.ok()?;
+            if bytes.is_empty() {
+                return None;
+            }
+            self.pending.extend_from_slice(&bytes);
         }
-        if pending.len() > LINE_BYTES {
-            return eprintln!("stopped reading: a line was longer than {LINE_BYTES} bytes");
+    }
+
+    async fn next_message(&mut self) -> Option<Value> {
+        loop {
+            match serde_json::from_str(&self.next().await?) {
+                Ok(message) => return Some(message),
+                Err(error) => eprintln!("ignored a message: {error}"),
+            }
+            glib::timeout_future(MESSAGE_GAP).await;
         }
+    }
+}
+
+async fn lines(stream: &impl IsA<gio::InputStream>, mut heard: impl FnMut(&str)) {
+    let mut lines = Lines::new(stream);
+    while let Some(line) = lines.next().await {
+        heard(&line);
     }
 }
 
@@ -96,7 +123,7 @@ fn follow(command: &'static [&'static str], heard: impl Fn(&str) + 'static) {
             if let Ok(child) = gio::Subprocess::newv(&args, flags)
                 && let Some(output) = child.stdout_pipe()
             {
-                lines(&output, Duration::ZERO, &heard).await;
+                lines(&output, &heard).await;
             }
             glib::timeout_future_seconds(5).await;
         }
@@ -156,7 +183,7 @@ fn follow_config(app: &Shared) {
     glib::spawn_future_local(async move {
         let address = gio::UnixSocketAddress::new(&socket);
         let Ok(connection) = gio::SocketClient::new().connect_future(&address).await else { return };
-        lines(&connection.input_stream(), Duration::ZERO, |event| {
+        lines(&connection.input_stream(), |event| {
             if event.starts_with("configreloaded") {
                 reload();
             }
@@ -349,7 +376,18 @@ fn follow_system(app: &Shared, bus: &gio::DBusConnection) {
 
 // ---- Media players, over MPRIS
 
-thread_local!(static PLAYERS: RefCell<HashMap<String, Media>> = RefCell::default());
+/// Whether a player is being read, and whether it changed meanwhile.
+#[derive(Default)]
+struct Reading {
+    busy: bool,
+    again: bool,
+}
+
+thread_local! {
+    static PLAYERS: RefCell<HashMap<String, Media>> = RefCell::default();
+    /// The connections that own a player's name. Signals from any other are ignored.
+    static OWNERS: RefCell<HashMap<String, Reading>> = RefCell::default();
+}
 
 fn follow_players(app: &Shared, bus: &gio::DBusConnection) {
     for signal in [(PROPERTIES, "PropertiesChanged"), (PLAYER, "Seeked")] {
@@ -365,10 +403,12 @@ fn follow_players(app: &Shared, bus: &gio::DBusConnection) {
             return;
         }
         if !old.is_empty() {
+            OWNERS.with_borrow_mut(|owners| owners.remove(&old));
             PLAYERS.with_borrow_mut(|players| players.remove(&old));
             choose_player(&shared);
         }
         if !new.is_empty() {
+            OWNERS.with_borrow_mut(|owners| _ = owners.entry(new.clone()).or_default());
             read_player(&shared, &session, new);
         }
     });
@@ -381,6 +421,7 @@ fn follow_players(app: &Shared, bus: &gio::DBusConnection) {
                 && let Ok(owner) = call(&bus, DBUS, "/org/freedesktop/DBus", (DBUS, "GetNameOwner"), Some((&name,).to_variant())).await
                 && let Some((owner,)) = owner.get::<(String,)>()
             {
+                OWNERS.with_borrow_mut(|owners| _ = owners.entry(owner.clone()).or_default());
                 read_player(&app, &bus, owner);
             }
         }
@@ -402,53 +443,85 @@ fn number(from: &glib::VariantDict, key: &str) -> Option<i64> {
     value.get::<i64>().or_else(|| value.get::<u64>().map(|n| n as i64)).or_else(|| value.get::<f64>().map(|n| n as i64))
 }
 
+/// Reads a player once at a time, and once more if it changed meanwhile.
 fn read_player(app: &Shared, bus: &gio::DBusConnection, sender: String) {
+    let start = OWNERS.with_borrow_mut(|owners| {
+        let Some(reading) = owners.get_mut(&sender) else { return false };
+        reading.again = reading.busy;
+        !std::mem::replace(&mut reading.busy, true)
+    });
+    if !start {
+        return;
+    }
     let (app, bus) = (app.clone(), bus.clone());
     glib::spawn_future_local(async move {
-        let Some(player) = properties(&bus, &sender, PLAYER_PATH, PLAYER).await else { return };
-        let metadata = glib::VariantDict::new(player.lookup_value("Metadata", None).as_ref());
-        let flag = |key| player.lookup::<bool>(key).ok().flatten().unwrap_or(false);
-        let status = text(&player, "PlaybackStatus");
-        if status != "Playing" && status != "Paused" {
-            PLAYERS.with_borrow_mut(|players| players.remove(&sender));
-            return choose_player(&app);
+        loop {
+            read_player_now(&app, &bus, &sender).await;
+            glib::timeout_future(MESSAGE_GAP).await;
+            let again = OWNERS.with_borrow_mut(|owners| {
+                let Some(reading) = owners.get_mut(&sender) else { return false };
+                reading.busy = std::mem::take(&mut reading.again);
+                reading.busy
+            });
+            if !again {
+                return;
+            }
         }
-        let artists = metadata.lookup_value("xesam:artist", None).and_then(|v| v.get::<Vec<String>>());
-        let mut media = Media {
-            bus: sender.clone(),
-            playing: status == "Playing",
-            title: short(&text(&metadata, "xesam:title")),
-            artist: short(&artists.unwrap_or_default().join(", ")),
-            track: metadata.lookup_value("mpris:trackid", None).and_then(|v| v.get()),
-            length: number(&metadata, "mpris:length").unwrap_or(0),
-            position: number(&player, "Position").unwrap_or(0),
-            read_at: glib::monotonic_time(),
-            rate: player.lookup::<f64>("Rate").ok().flatten().unwrap_or(1.0),
-            can_next: flag("CanGoNext"),
-            can_previous: flag("CanGoPrevious"),
-            can_seek: flag("CanSeek"),
-            art_url: text(&metadata, "mpris:artUrl"),
-            art: None,
-        };
-        let art_url = media.art_url.clone();
-        let fresh = PLAYERS.with_borrow_mut(|players| {
-            let known = players.get_mut(&sender).filter(|known| known.art_url == art_url);
-            // Once per cover: a player may announce the same one many times a second.
-            let fresh = known.is_none() && !art_url.is_empty();
-            media.art = known.and_then(|known| known.art.take());
-            players.insert(sender.clone(), media);
-            fresh
-        });
-        choose_player(&app);
-        if fresh && let Some(art) = load_art(&art_url).await {
+    });
+}
+
+async fn read_player_now(app: &Shared, bus: &gio::DBusConnection, sender: &str) {
+    let Some(player) = properties(bus, sender, PLAYER_PATH, PLAYER).await else { return };
+    if !OWNERS.with_borrow(|owners| owners.contains_key(sender)) {
+        return; // It left while being read.
+    }
+    let metadata = glib::VariantDict::new(player.lookup_value("Metadata", None).as_ref());
+    let flag = |key| player.lookup::<bool>(key).ok().flatten().unwrap_or(false);
+    let status = text(&player, "PlaybackStatus");
+    if status != "Playing" && status != "Paused" {
+        PLAYERS.with_borrow_mut(|players| players.remove(sender));
+        return choose_player(app);
+    }
+    let artists = metadata.lookup_value("xesam:artist", None).and_then(|v| v.get::<Vec<String>>());
+    let mut media = Media {
+        bus: sender.into(),
+        playing: status == "Playing",
+        title: short(&text(&metadata, "xesam:title")),
+        artist: short(&artists.unwrap_or_default().join(", ")),
+        track: metadata.lookup_value("mpris:trackid", None).and_then(|v| v.get()),
+        length: number(&metadata, "mpris:length").unwrap_or(0),
+        position: number(&player, "Position").unwrap_or(0),
+        read_at: glib::monotonic_time(),
+        rate: player.lookup::<f64>("Rate").ok().flatten().unwrap_or(1.0),
+        can_next: flag("CanGoNext"),
+        can_previous: flag("CanGoPrevious"),
+        can_seek: flag("CanSeek"),
+        art_url: text(&metadata, "mpris:artUrl"),
+        art: None,
+    };
+    let art_url = media.art_url.clone();
+    let fresh = PLAYERS.with_borrow_mut(|players| {
+        let known = players.get_mut(sender).filter(|known| known.art_url == art_url);
+        // Once per cover: a player may announce the same one many times a second.
+        let fresh = known.is_none() && !art_url.is_empty();
+        media.art = known.and_then(|known| known.art.take());
+        players.insert(sender.into(), media);
+        fresh
+    });
+    choose_player(app);
+    if fresh {
+        // On its own, so a slow cover does not hold up play and pause.
+        let (app, sender) = (app.clone(), sender.to_string());
+        glib::spawn_future_local(async move {
+            let Some(art) = load_art(&art_url).await else { return };
             PLAYERS.with_borrow_mut(|players| {
                 if let Some(player) = players.get_mut(&sender).filter(|player| player.art_url == art_url) {
                     player.art = Some(art);
                 }
             });
             choose_player(&app);
-        }
-    });
+        });
+    }
 }
 
 async fn load_art(url: &str) -> Option<Pixbuf> {
@@ -583,8 +656,13 @@ fn choose_player(app: &Shared) {
 
 /// A paused player gives the island up after a while, unless its card is open.
 fn leave_when_paused(app: &Shared) {
+    thread_local!(static LEAVING: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) });
+    if let Some(earlier) = LEAVING.take() {
+        earlier.remove();
+    }
     let app = app.clone();
-    glib::timeout_add_local_once(Duration::from_secs(20), move || {
+    let timer = glib::timeout_add_local_once(Duration::from_secs(20), move || {
+        LEAVING.set(None);
         if app.borrow().playing() || !app.borrow().activities.iter().any(|a| a.id == MEDIA) {
             return;
         }
@@ -593,6 +671,7 @@ fn leave_when_paused(app: &Shared) {
         }
         update(&app, |app| app.clear(MEDIA));
     });
+    LEAVING.set(Some(timer));
 }
 
 fn with_player(app: &Shared, then: impl AsyncFnOnce(gio::DBusConnection, String) + 'static) {
@@ -637,41 +716,51 @@ pub fn reread(app: &Shared) {
 
 // ---- The socket: the bar plugin, the command line, and any app with something to show
 
+struct Client {
+    connection: gio::SocketConnection,
+    spoke: Rc<Cell<bool>>,
+    reading: glib::JoinHandle<()>,
+}
+
+/// Drops the oldest connection of the least use: a silent one, then one that is not a bar, then
+/// a bar, which connects again by itself.
+fn make_way(app: &Shared, open: &mut Vec<Client>) {
+    let bars = &mut app.borrow_mut().bars;
+    let least = (0..open.len()).min_by_key(|at| (bars.contains(&open[*at].connection), open[*at].spoke.get()));
+    if let Some(least) = least {
+        let client = open.remove(least);
+        client.reading.abort();
+        bars.retain(|bar| bar != &client.connection);
+    }
+}
+
 pub fn serve(app: &Shared, path: &Path) -> Result<(), glib::Error> {
     let listener = gio::SocketListener::new();
     let address = gio::UnixSocketAddress::new(path);
     listener.add_address(&address, gio::SocketType::Stream, gio::SocketProtocol::Default, glib::Object::NONE)?;
     let app = app.clone();
-    let open = Rc::new(RefCell::new(Vec::<(gio::SocketConnection, glib::JoinHandle<()>)>::new()));
+    let open = Rc::new(RefCell::new(Vec::<Client>::new()));
     glib::spawn_future_local(async move {
         while let Ok((connection, _)) = listener.accept_future().await {
-            // The oldest makes way, so the bar can always connect. It tries again if it was the oldest.
             if open.borrow().len() >= CONNECTIONS {
-                let (oldest, reading) = open.borrow_mut().remove(0);
-                reading.abort();
-                app.borrow_mut().bars.retain(|bar| bar != &oldest);
+                make_way(&app, &mut open.borrow_mut());
             }
             let spoke = Rc::new(Cell::new(false));
-            let (silent, waiting) = (spoke.clone(), connection.downgrade());
-            glib::timeout_add_local_once(FIRST_MESSAGE, move || {
-                if let Some(connection) = waiting.upgrade().filter(|_| !silent.get()) {
-                    let _ = connection.socket().shutdown(true, true);
-                }
-            });
-            let (app, from, others) = (app.clone(), connection.clone(), open.clone());
+            let (app, from, others, speaks) = (app.clone(), connection.clone(), open.clone(), spoke.clone());
+            // Everything a connection costs lives in this task, and goes when it ends or is aborted.
             let reading = glib::spawn_future_local(async move {
-                lines(&from.input_stream(), MESSAGE_GAP, |line| match serde_json::from_str(line) {
-                    Ok(message) => {
-                        spoke.set(true);
-                        receive(&app, &from, &message);
-                    }
-                    Err(error) => eprintln!("ignored a message: {error}"),
-                })
-                .await;
+                let mut lines = Lines::new(&from.input_stream());
+                let mut message = glib::future_with_timeout(FIRST_MESSAGE, lines.next_message()).await.ok().flatten();
+                while let Some(heard) = message {
+                    speaks.set(true);
+                    receive(&app, &from, &heard);
+                    glib::timeout_future(MESSAGE_GAP).await;
+                    message = lines.next_message().await;
+                }
                 app.borrow_mut().bars.retain(|bar| bar != &from);
-                others.borrow_mut().retain(|(other, _)| other != &from);
+                others.borrow_mut().retain(|other| other.connection != from);
             });
-            open.borrow_mut().push((connection, reading));
+            open.borrow_mut().push(Client { connection, spoke, reading });
         }
     });
     Ok(())
@@ -754,7 +843,7 @@ mod tests {
             let mut heard = vec![];
             let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(input));
             let context = glib::MainContext::new();
-            context.with_thread_default(|| context.block_on(lines(&stream, Duration::ZERO, |line| heard.push(line.len())))).unwrap();
+            context.with_thread_default(|| context.block_on(lines(&stream, |line| heard.push(line.len())))).unwrap();
             heard
         };
         assert_eq!(hear(b"one\n\nthree\n".to_vec()), [3, 0, 5]);
