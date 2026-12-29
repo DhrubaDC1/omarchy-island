@@ -478,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "omarchy-island"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "gtk4",
  "gtk4-layer-shell",

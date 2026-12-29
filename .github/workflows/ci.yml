@@ -14,7 +14,7 @@ jobs:
     steps:
       - run: pacman -Syu --noconfirm --needed rust gtk4 gtk4-layer-shell git jq
       - uses: actions/checkout@v4
-      - run: bash -n install.sh && bash -n uninstall.sh && jq -e . manifest.json
+      - run: bash -n install.sh && bash -n uninstall.sh && jq -e . manifest.json && ./test-common.sh
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
