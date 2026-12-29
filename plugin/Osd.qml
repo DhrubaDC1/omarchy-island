@@ -43,6 +43,8 @@ Item {
     id: island
     path: Quickshell.env("XDG_RUNTIME_DIR") + "/omarchy-island.sock"
     connected: true
+    // The island drops connections that say nothing. A shell that just connected shows no OSD.
+    onConnectedChanged: if (connected) root.close()
   }
 
   // Runs only while the island is away, to find it again.

@@ -1,8 +1,8 @@
 //! Everything the island listens to. Each source waits on events; none of them polls.
 use crate::app::{self, Activity, App, MEDIA, Media, Osd, RECORDING, Shared, update};
-use gtk4::{gdk_pixbuf::Pixbuf, gio, glib, prelude::*};
+use gtk4::{gdk_pixbuf::{Colorspace, Pixbuf}, gio, glib, prelude::*};
 use serde_json::Value;
-use std::{cell::{Cell, RefCell}, collections::HashMap, io::Read, path::{Path, PathBuf}, rc::Rc, time::Duration};
+use std::{cell::{Cell, RefCell}, collections::HashMap, io::Read, os::unix::fs::OpenOptionsExt, path::Path, rc::Rc, time::Duration};
 
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 const PLAYER_PATH: &str = "/org/mpris/MediaPlayer2";
@@ -13,11 +13,13 @@ const LINE_BYTES: usize = 16 * 1024;
 const TEXT_CHARS: usize = 200;
 const CONNECTIONS: usize = 32;
 const ACTIVITIES: usize = 32;
+/// How long a new connection has to say something.
+const FIRST_MESSAGE: Duration = Duration::from_secs(5);
 /// Rest after each message, so one connection sends at most 100 a second.
 const MESSAGE_GAP: Duration = Duration::from_millis(10);
 const ART_BYTES: usize = 8_000_000;
 const ART_PIXELS: u64 = 4096 * 4096;
-const ART_DOWNLOADS: usize = 4;
+const ART_LOADS: usize = 4;
 /// Where Spotify, YouTube, YouTube Music and Tidal keep covers. No other host is contacted.
 const ART_HOSTS: [&str; 4] = ["i.scdn.co", "i.ytimg.com", "lh3.googleusercontent.com", "resources.tidal.com"];
 
@@ -450,21 +452,30 @@ fn read_player(app: &Shared, bus: &gio::DBusConnection, sender: String) {
 }
 
 async fn load_art(url: &str) -> Option<Pixbuf> {
-    if url.starts_with("file://") {
-        let (path, _): (PathBuf, _) = glib::filename_from_uri(url).ok()?;
-        return decode_art(&read_art(&path)?);
-    }
-    if !art_host_allowed(url) {
+    thread_local!(static LOADING: Cell<usize> = const { Cell::new(0) });
+    if LOADING.get() >= ART_LOADS {
         return None;
     }
-    thread_local!(static DOWNLOADS: Cell<usize> = const { Cell::new(0) });
-    if DOWNLOADS.get() >= ART_DOWNLOADS {
-        return None;
-    }
-    DOWNLOADS.set(DOWNLOADS.get() + 1);
-    let image = download(url).await;
-    DOWNLOADS.set(DOWNLOADS.get() - 1);
-    decode_art(&image?)
+    LOADING.set(LOADING.get() + 1);
+    let art = if url.starts_with("file://") {
+        let url = url.to_string();
+        in_background(move || decode_art(&read_art(&glib::filename_from_uri(&url).ok()?.0)?)).await
+    } else if art_host_allowed(url)
+        && let Some(image) = download(url).await
+    {
+        in_background(move || decode_art(&image)).await
+    } else {
+        None
+    };
+    LOADING.set(LOADING.get() - 1);
+    art
+}
+
+/// Keeps slow disks and big pictures from holding the island up. Only the pixels can change threads.
+async fn in_background(load: impl FnOnce() -> Option<Pixbuf> + Send + 'static) -> Option<Pixbuf> {
+    let load = move || load().map(|art| (art.read_pixel_bytes(), art.has_alpha(), art.width(), art.height(), art.rowstride()));
+    let (pixels, alpha, width, height, rowstride) = gio::spawn_blocking(load).await.ok()??;
+    Some(Pixbuf::from_bytes(&pixels, Colorspace::Rgb, alpha, 8, width, height, rowstride))
 }
 
 fn art_host_allowed(url: &str) -> bool {
@@ -481,13 +492,16 @@ async fn download(url: &str) -> Option<glib::Bytes> {
     image.filter(|_| curl.is_successful())
 }
 
-/// Reads regular files only: a pipe or a device might never end.
+/// Reads regular files only: a pipe or a device might never end. Opens without waiting and
+/// asks the open file what it is, since the path could lead elsewhere a moment later.
 fn read_art(path: &Path) -> Option<Vec<u8>> {
-    if !std::fs::metadata(path).ok()?.is_file() {
+    const O_NONBLOCK: i32 = 0o4000;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
     let mut image = vec![];
-    std::fs::File::open(path).ok()?.take(ART_BYTES as u64 + 1).read_to_end(&mut image).ok()?;
+    file.take(ART_BYTES as u64 + 1).read_to_end(&mut image).ok()?;
     (image.len() <= ART_BYTES).then_some(image)
 }
 
@@ -628,24 +642,36 @@ pub fn serve(app: &Shared, path: &Path) -> Result<(), glib::Error> {
     let address = gio::UnixSocketAddress::new(path);
     listener.add_address(&address, gio::SocketType::Stream, gio::SocketProtocol::Default, glib::Object::NONE)?;
     let app = app.clone();
-    let open = Rc::new(());
+    let open = Rc::new(RefCell::new(Vec::<(gio::SocketConnection, glib::JoinHandle<()>)>::new()));
     glib::spawn_future_local(async move {
         while let Ok((connection, _)) = listener.accept_future().await {
-            // Each connection holds one more, and the listener holds the first.
-            if Rc::strong_count(&open) > CONNECTIONS {
-                eprintln!("refused a connection: {CONNECTIONS} are open");
-                continue;
+            // The oldest makes way, so the bar can always connect. It tries again if it was the oldest.
+            if open.borrow().len() >= CONNECTIONS {
+                let (oldest, reading) = open.borrow_mut().remove(0);
+                reading.abort();
+                app.borrow_mut().bars.retain(|bar| bar != &oldest);
             }
-            let (app, open) = (app.clone(), open.clone());
-            glib::spawn_future_local(async move {
-                lines(&connection.input_stream(), MESSAGE_GAP, |line| match serde_json::from_str(line) {
-                    Ok(message) => receive(&app, &connection, &message),
+            let spoke = Rc::new(Cell::new(false));
+            let (silent, waiting) = (spoke.clone(), connection.downgrade());
+            glib::timeout_add_local_once(FIRST_MESSAGE, move || {
+                if let Some(connection) = waiting.upgrade().filter(|_| !silent.get()) {
+                    let _ = connection.socket().shutdown(true, true);
+                }
+            });
+            let (app, from, others) = (app.clone(), connection.clone(), open.clone());
+            let reading = glib::spawn_future_local(async move {
+                lines(&from.input_stream(), MESSAGE_GAP, |line| match serde_json::from_str(line) {
+                    Ok(message) => {
+                        spoke.set(true);
+                        receive(&app, &from, &message);
+                    }
                     Err(error) => eprintln!("ignored a message: {error}"),
                 })
                 .await;
-                app.borrow_mut().bars.retain(|bar| bar != &connection);
-                drop(open);
+                app.borrow_mut().bars.retain(|bar| bar != &from);
+                others.borrow_mut().retain(|(other, _)| other != &from);
             });
+            open.borrow_mut().push((connection, reading));
         }
     });
     Ok(())
@@ -757,12 +783,12 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("omarchy-island-test-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let picture = folder.join("cover.png");
-        Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 600, 300).unwrap().savev(&picture, "png", &[]).unwrap();
+        Pixbuf::new(Colorspace::Rgb, false, 8, 600, 300).unwrap().savev(&picture, "png", &[]).unwrap();
         let cover = decode_art(&read_art(&picture).unwrap()).unwrap();
         assert_eq!((cover.width(), cover.height()), (224, 112));
 
         // A small file that decodes to more than ART_PIXELS.
-        Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 17_000, 1_000).unwrap().savev(&picture, "png", &[]).unwrap();
+        Pixbuf::new(Colorspace::Rgb, false, 8, 17_000, 1_000).unwrap().savev(&picture, "png", &[]).unwrap();
         assert!(decode_art(&read_art(&picture).unwrap()).is_none());
         for (kind, header) in [
             ("jpeg", &b"\xff\xd8\xff\xe0\0\x04ab\xff\xc2\0\x11\x08\x01\x2c\x02\x58"[..]),
@@ -779,6 +805,9 @@ mod tests {
         std::fs::File::create(&picture).unwrap().set_len(ART_BYTES as u64 + 1).unwrap();
         assert!(read_art(&picture).is_none());
         assert!(read_art(Path::new("/dev/zero")).is_none());
+        let pipe = folder.join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        assert!(read_art(&pipe).is_none());
         assert!(read_art(&folder).is_none());
         std::fs::remove_dir_all(&folder).unwrap();
     }
