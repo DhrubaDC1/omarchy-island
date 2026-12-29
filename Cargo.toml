@@ -1,6 +1,6 @@
 [package]
 name = "omarchy-island"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2024"
 description = "A dynamic island for the Omarchy bar"
 license = "MIT"

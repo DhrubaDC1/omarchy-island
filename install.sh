@@ -41,19 +41,7 @@ for _ in {1..40}; do
   omarchy plugin list --json | jq -e --arg id "$id" 'any(.[]; .id == $id)' >/dev/null && break
   sleep 0.1
 done
-omarchy plugin enable "$id"
-# One spacer on each side of the clock, so it stays centered while the island grows. Both
-# stay where they are if they are on the bar already.
-edit_shell_json '
-  def island: select(type == "object" and .id == $id);
-  def others: map(select((.id? // .) != $id));
-  if [.bar.layout[]? | arrays[] | island.side] | contains(["start"]) and contains(["end"]) then .
-  else
-    .bar.layout |= map_values(if type == "array" then others else . end)
-    | .bar.layout.centerBegin = (.bar.layout.centerBegin // []) + [{id: $id, side: "start"}]
-    | .bar.layout.centerEnd = [{id: $id, side: "end"}] + (.bar.layout.centerEnd // [])
-  end
-'
+add_spacers
 
 systemctl --user daemon-reload
 systemctl --user enable --quiet omarchy-island.service

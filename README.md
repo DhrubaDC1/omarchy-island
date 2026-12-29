@@ -122,8 +122,9 @@ out of your bar layout.
 - Adds a user service, `omarchy-island.service`. If you changed that file, the
   installer stops instead of replacing it. `systemctl --user edit omarchy-island`
   keeps your settings apart from it.
-- Backs up `~/.config/omarchy/shell.json`, then adds the plugin on both sides of
-  the clock and lets it stand in for `omarchy.osd`. Widgets you have moved stay put.
+- Backs up `~/.config/omarchy/shell.json`, then asks the Omarchy shell to add the
+  plugin on both sides of the clock and let it stand in for `omarchy.osd`. The
+  installer never writes that file itself. Widgets you have moved stay put.
 - Restarts the Omarchy shell after an update, so that it loads the new version.
 - Installs `gtk4-layer-shell`, and `rust` if you have no `cargo`, which asks for
   your password. Rust is about 100 MB to download, and you can remove it afterwards.

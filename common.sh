@@ -23,38 +23,60 @@ which Tombolo never touches. Then remove that file and run this again." ;;
   fi
 }
 
-# Applies a jq program to shell.json, which the shell and other tools write too. The new
-# file replaces the old one whole, and only if that is still the one the edit was made from.
-# Repeats until neither the file nor the running shell has anything left to change.
-edit_shell_json() {
-  local file before after running new
-  file=$(readlink -f "$shell_json")
-  same() { [[ $(jq -S . <<<"$1") == "$(jq -S --arg id "$id" "$2" <<<"$1")" ]]; }
-  for _ in {1..50}; do
-    before=$(<"$file")
-    # Empty for a moment while something else writes it in place.
-    if ! jq -e 'type == "object"' <<<"$before" &>/dev/null; then
-      sleep 0.1
-      continue
-    fi
-    if same "$before" "$1"; then
-      running=$(omarchy-shell shell listShellConfig)
-      same "$running" "$1" && return
-      omarchy-shell shell reloadConfig >/dev/null
-    else
-      after=$(jq --arg id "$id" "$1" <<<"$before")
-      new=$(mktemp "$file.XXXXXX")
-      printf '%s\n' "$after" >"$new"
-      chmod --reference="$file" "$new"
-      sync "$new"
-      if [[ $(<"$file") == "$before" ]]; then
-        mv -f "$new" "$file"
-        omarchy-shell shell reloadConfig >/dev/null
-      else
-        rm -f "$new"
-      fi
-    fi
+# How many times an ID is on the bar.
+on_bar() {
+  omarchy-shell shell listShellConfig |
+    jq --arg id "$1" '[.bar.layout[]? | arrays[] | select((.id? // .) == $id)] | length'
+}
+
+# Waits until the shell has saved its last change and read everyone else's.
+settled() {
+  local try
+  for try in {1..50}; do
+    cmp -s <(jq -S . "$shell_json" 2>/dev/null) <(omarchy-shell shell listShellConfig | jq -S .) && return
+    # Not noticed by itself, as with a file behind a link.
+    if ((try == 20)); then omarchy-shell shell reloadConfig >/dev/null; fi
     sleep 0.1
   done
-  fail "$shell_json is unreadable, or keeps changing. It was left as it is."
+  fail "The Omarchy shell and $shell_json do not agree. Check that file for mistakes, then run this again."
+}
+
+# Asks the shell for one change to its config. Nothing here writes shell.json: the shell
+# owns it, and makes each change in one step.
+tell() {
+  local reply
+  settled
+  reply=$(omarchy-shell shell "$@") || fail "The Omarchy shell did not answer. Run this again."
+  [[ $reply == ok ]] || fail "The Omarchy shell refused a change to the bar: $reply"
+}
+
+# One spacer on each side of the clock, so it stays centered while the island grows. Both
+# stay where they are if they are on the bar already.
+add_spacers() {
+  # The shell adds a widget only while its ID is not on the bar, so the first spacer goes
+  # by another name while the second is added. Still there if an install stopped halfway.
+  local held=$id.start
+  (($(on_bar "$held") == 0)) || tell setBarWidget "$held" id "\"$id\"" '{}'
+  if (($(on_bar "$id") >= 2)); then
+    tell enablePlugin "$id" '{}'
+  else
+    tell enablePlugin "$id" '{"section":"centerBegin"}'
+    tell setBarWidget "$id" side '"start"' '{}'
+    tell setBarWidget "$id" id "\"$held\"" '{}'
+    tell enablePlugin "$id" '{"section":"centerEnd","index":0}'
+    tell setBarWidget "$held" id "\"$id\"" '{}'
+  fi
+  settled
+}
+
+# Takes the spacers off and gives Omarchy its own on-screen display back.
+remove_spacers() {
+  local held=$id.start
+  (($(on_bar "$held") == 0)) || tell setBarWidget "$held" id "\"$id\"" '{}'
+  while (($(on_bar "$id") > 0)); do tell setPluginEnabled "$id" false; done
+  # The shell puts omarchy.osd where a spacer was, and an OSD is no bar widget.
+  while (($(on_bar omarchy.osd) > 0)); do tell setPluginEnabled omarchy.osd false; done
+  tell setPluginEnabled "$id" false
+  tell setPluginEnabled omarchy.osd true
+  settled
 }
