@@ -111,8 +111,8 @@ omarchy plugin update io.github.dhrubadc1.omarchy-island && ./install.sh
 ./uninstall.sh
 ```
 
-Uninstalling gives Omarchy its own on-screen display back and takes the island
-out of your bar layout.
+Uninstalling takes the island out of your bar layout and gives Omarchy its own
+on-screen display back, unless you had switched that off yourself.
 
 <details>
 <summary><b>What the installer does</b></summary>

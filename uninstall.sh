@@ -1,5 +1,5 @@
 #!/bin/bash
-# Removes omarchy-island and gives Omarchy its own on-screen display back.
+# Removes omarchy-island and undoes what install.sh changed.
 set -euo pipefail
 
 # In a function, so bash has read all of it before the folder it is in goes away.

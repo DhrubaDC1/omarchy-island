@@ -67,16 +67,23 @@ add_spacers() {
     tell setBarWidget "$held" id "\"$id\"" '{}'
   fi
   settled
+  (($(on_bar "$id") >= 2 && $(on_bar "$held") == 0)) || fail "The bar did not change as expected. Run this again."
 }
 
-# Takes the spacers off and gives Omarchy its own on-screen display back.
+# Takes the spacers off and switches the plugin off. The shell then brings omarchy.osd back,
+# but only if it was switched off for Tombolo and not by you: it keeps note of that.
 remove_spacers() {
-  local held=$id.start
-  (($(on_bar "$held") == 0)) || tell setBarWidget "$held" id "\"$id\"" '{}'
-  while (($(on_bar "$id") > 0)); do tell setPluginEnabled "$id" false; done
-  # The shell puts omarchy.osd where a spacer was, and an OSD is no bar widget.
-  while (($(on_bar omarchy.osd) > 0)); do tell setPluginEnabled omarchy.osd false; done
+  local held=$id.start left
+  (($(on_bar "$held") == 0)) || tell setPluginEnabled "$held" false
+  left=$(on_bar "$id")
+  while ((left > 0)); do
+    # By another name first: the shell would put omarchy.osd in its place on the bar.
+    tell setBarWidget "$id" id "\"$held\"" '{}'
+    tell setPluginEnabled "$held" false
+    settled
+    left=$((left - 1))
+    (($(on_bar "$id") == left && $(on_bar "$held") == 0)) || fail "The bar did not change as expected. Run this again."
+  done
   tell setPluginEnabled "$id" false
-  tell setPluginEnabled omarchy.osd true
   settled
 }
