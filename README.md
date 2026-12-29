@@ -28,7 +28,8 @@ omarchy plugin add https://github.com/DhrubaDC1/omarchy-island --yes
 ~/.config/omarchy/plugins/io.github.dhrubadc1.omarchy-island/install.sh
 ```
 
-That's it: nothing to configure, and it starts with your desktop. Change the
+The second command builds it on your machine, which takes a minute or so. After
+that there is nothing to configure, and it starts with your desktop. Change the
 volume to say hello. The command it adds is `omarchy-island`.
 
 ## It belongs on the bar
@@ -116,15 +117,16 @@ out of your bar layout.
 <details>
 <summary><b>What the installer does</b></summary>
 
-- Downloads the release binary to `~/.local/bin` after checking it against the
-  SHA-256 in this repository. `./install.sh --build` builds it from source instead.
+- Builds the source in this folder and puts the program in `~/.local/bin`. No
+  prebuilt binary is downloaded, only the Rust libraries pinned in `Cargo.lock`.
 - Adds a user service, `omarchy-island.service`.
 - Backs up `~/.config/omarchy/shell.json`, then adds the plugin on both sides of
   the clock and lets it stand in for `omarchy.osd`.
-- Installs `gtk4-layer-shell` if it is missing, which asks for your password.
+- Installs `gtk4-layer-shell`, and `rust` if you have no `cargo`, which asks for
+  your password. Rust is about 100 MB to download, and you can remove it afterwards.
 
 Everything it does stays on your machine. The one thing it fetches is cover art,
-when a player gives a web address for it.
+and only from Spotify, YouTube, YouTube Music and Tidal's own image servers.
 
 </details>
 
@@ -132,7 +134,6 @@ when a player gives a web address for it.
 
 - The bar has to be at the top, with the clock in its center.
 - Notifications stay in Omarchy's own popups, so you don't see each one twice.
-- Bluetooth and dictation are the least tested so far. Reports are very welcome.
 - Volume and brightness only show while the island is running. If they stop:
   `systemctl --user status omarchy-island`
 
@@ -145,7 +146,7 @@ makes room on the bar and passes on the on-screen display.
 
 ```bash
 cargo test
-./install.sh --build    # try your change on your own bar
+./install.sh    # try your change on your own bar
 ```
 
 `src/sources.rs` is where a new source goes, and `src/view.rs` is how things look

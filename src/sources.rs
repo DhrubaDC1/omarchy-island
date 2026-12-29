@@ -2,11 +2,24 @@
 use crate::app::{self, Activity, App, MEDIA, Media, Osd, RECORDING, Shared, update};
 use gtk4::{gdk_pixbuf::Pixbuf, gio, glib, prelude::*};
 use serde_json::Value;
-use std::{cell::RefCell, collections::HashMap, path::{Path, PathBuf}, rc::Rc, time::Duration};
+use std::{cell::{Cell, RefCell}, collections::HashMap, io::Read, path::{Path, PathBuf}, rc::Rc, time::Duration};
 
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 const PLAYER_PATH: &str = "/org/mpris/MediaPlayer2";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+
+// What other programs may take up here. All far above what real use needs.
+const LINE_BYTES: usize = 16 * 1024;
+const TEXT_CHARS: usize = 200;
+const CONNECTIONS: usize = 32;
+const ACTIVITIES: usize = 32;
+/// Rest after each message, so one connection sends at most 100 a second.
+const MESSAGE_GAP: Duration = Duration::from_millis(10);
+const ART_BYTES: usize = 8_000_000;
+const ART_PIXELS: u64 = 4096 * 4096;
+const ART_DOWNLOADS: usize = 4;
+/// Where Spotify, YouTube, YouTube Music and Tidal keep covers. No other host is contacted.
+const ART_HOSTS: [&str; 4] = ["i.scdn.co", "i.ytimg.com", "lh3.googleusercontent.com", "resources.tidal.com"];
 
 pub fn start(app: &Shared) {
     follow_config(app);
@@ -45,11 +58,28 @@ fn on_signal(bus: &gio::DBusConnection, sender: Option<&str>, signal: (&str, &st
     std::mem::forget(bus.subscribe_to_signal(sender, Some(signal.0), Some(signal.1), path, arg0, gio::DBusSignalFlags::NONE, heard));
 }
 
-async fn lines(stream: &impl IsA<gio::InputStream>, mut heard: impl FnMut(&str)) {
-    let reader = gio::DataInputStream::new(stream);
-    while let Ok(Some(line)) = reader.read_line_utf8_future(glib::Priority::DEFAULT).await {
-        heard(&line);
+/// Hears each line until the stream ends or sends one longer than `LINE_BYTES`, resting for `gap` after each.
+async fn lines(stream: &impl IsA<gio::InputStream>, gap: Duration, mut heard: impl FnMut(&str)) {
+    let mut pending = Vec::new();
+    while let Ok(bytes) = stream.read_bytes_future(4096, glib::Priority::DEFAULT).await
+        && !bytes.is_empty()
+    {
+        pending.extend_from_slice(&bytes);
+        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            heard(&String::from_utf8_lossy(&line[..end]));
+            if !gap.is_zero() {
+                glib::timeout_future(gap).await;
+            }
+        }
+        if pending.len() > LINE_BYTES {
+            return eprintln!("stopped reading: a line was longer than {LINE_BYTES} bytes");
+        }
     }
+}
+
+fn short(text: &str) -> String {
+    text.chars().take(TEXT_CHARS).collect()
 }
 
 /// Hears each line `command` prints, starting it again if it ends.
@@ -64,7 +94,7 @@ fn follow(command: &'static [&'static str], heard: impl Fn(&str) + 'static) {
             if let Ok(child) = gio::Subprocess::newv(&args, flags)
                 && let Some(output) = child.stdout_pipe()
             {
-                lines(&output, &heard).await;
+                lines(&output, Duration::ZERO, &heard).await;
             }
             glib::timeout_future_seconds(5).await;
         }
@@ -124,7 +154,7 @@ fn follow_config(app: &Shared) {
     glib::spawn_future_local(async move {
         let address = gio::UnixSocketAddress::new(&socket);
         let Ok(connection) = gio::SocketClient::new().connect_future(&address).await else { return };
-        lines(&connection.input_stream(), |event| {
+        lines(&connection.input_stream(), Duration::ZERO, |event| {
             if event.starts_with("configreloaded") {
                 reload();
             }
@@ -385,8 +415,8 @@ fn read_player(app: &Shared, bus: &gio::DBusConnection, sender: String) {
         let mut media = Media {
             bus: sender.clone(),
             playing: status == "Playing",
-            title: text(&metadata, "xesam:title"),
-            artist: artists.unwrap_or_default().join(", "),
+            title: short(&text(&metadata, "xesam:title")),
+            artist: short(&artists.unwrap_or_default().join(", ")),
             track: metadata.lookup_value("mpris:trackid", None).and_then(|v| v.get()),
             length: number(&metadata, "mpris:length").unwrap_or(0),
             position: number(&player, "Position").unwrap_or(0),
@@ -401,8 +431,9 @@ fn read_player(app: &Shared, bus: &gio::DBusConnection, sender: String) {
         let art_url = media.art_url.clone();
         let fresh = PLAYERS.with_borrow_mut(|players| {
             let known = players.get_mut(&sender).filter(|known| known.art_url == art_url);
+            // Once per cover: a player may announce the same one many times a second.
+            let fresh = known.is_none() && !art_url.is_empty();
             media.art = known.and_then(|known| known.art.take());
-            let fresh = media.art.is_none() && !art_url.is_empty();
             players.insert(sender.clone(), media);
             fresh
         });
@@ -419,20 +450,88 @@ fn read_player(app: &Shared, bus: &gio::DBusConnection, sender: String) {
 }
 
 async fn load_art(url: &str) -> Option<Pixbuf> {
-    const SIZE: i32 = 224;
     if url.starts_with("file://") {
         let (path, _): (PathBuf, _) = glib::filename_from_uri(url).ok()?;
-        return Pixbuf::from_file_at_scale(path, SIZE, SIZE, true).ok();
+        return decode_art(&read_art(&path)?);
     }
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+    if !art_host_allowed(url) {
         return None;
     }
-    let command = ["curl", "-sfL", "--proto", "=http,https", "--max-time", "10", "--max-filesize", "8000000", url];
+    thread_local!(static DOWNLOADS: Cell<usize> = const { Cell::new(0) });
+    if DOWNLOADS.get() >= ART_DOWNLOADS {
+        return None;
+    }
+    DOWNLOADS.set(DOWNLOADS.get() + 1);
+    let image = download(url).await;
+    DOWNLOADS.set(DOWNLOADS.get() - 1);
+    decode_art(&image?)
+}
+
+fn art_host_allowed(url: &str) -> bool {
+    url.strip_prefix("https://").and_then(|rest| rest.split_once('/')).is_some_and(|(host, _)| ART_HOSTS.contains(&host))
+}
+
+/// Follows no redirects, which could lead away from the allowed hosts.
+async fn download(url: &str) -> Option<glib::Bytes> {
+    let limit = ART_BYTES.to_string();
+    let command = ["curl", "-sf", "--globoff", "--proto", "=https", "--max-time", "10", "--max-filesize", &limit, url];
     let args: Vec<&std::ffi::OsStr> = command.iter().map(AsRef::as_ref).collect();
     let curl = gio::Subprocess::newv(&args, gio::SubprocessFlags::STDOUT_PIPE).ok()?;
     let (image, _) = curl.communicate_future(None).await.ok()?;
-    let image = gio::MemoryInputStream::from_bytes(&image?);
+    image.filter(|_| curl.is_successful())
+}
+
+/// Reads regular files only: a pipe or a device might never end.
+fn read_art(path: &Path) -> Option<Vec<u8>> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut image = vec![];
+    std::fs::File::open(path).ok()?.take(ART_BYTES as u64 + 1).read_to_end(&mut image).ok()?;
+    (image.len() <= ART_BYTES).then_some(image)
+}
+
+/// Decodes only a picture whose own header says it is a reasonable size.
+fn decode_art(image: &[u8]) -> Option<Pixbuf> {
+    const SIZE: i32 = 224;
+    let (width, height) = picture_size(image)?;
+    if width * height > ART_PIXELS {
+        return None;
+    }
+    let image = gio::MemoryInputStream::from_bytes(&glib::Bytes::from(image));
     Pixbuf::from_stream_at_scale(&image, SIZE, SIZE, true, gio::Cancellable::NONE).ok()
+}
+
+/// The width and height a PNG, JPEG or WebP header gives. GdkPixbuf only tells once it has decoded everything.
+fn picture_size(image: &[u8]) -> Option<(u64, u64)> {
+    let number = |at: usize, bytes: usize| Some(image.get(at..at + bytes)?.iter().fold(0, |sum, byte| sum << 8 | *byte as u64));
+    let little = |at: usize, bytes: usize| Some(image.get(at..at + bytes)?.iter().rev().fold(0, |sum, byte| sum << 8 | *byte as u64));
+    if image.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some((number(16, 4)?, number(20, 4)?));
+    }
+    if image.starts_with(b"RIFF") && image.get(8..12)? == b"WEBP" {
+        return match image.get(12..16)? {
+            b"VP8 " => Some((little(26, 2)? & 0x3fff, little(28, 2)? & 0x3fff)),
+            b"VP8L" => little(21, 4).map(|bits| ((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1)),
+            b"VP8X" => Some((little(24, 3)? + 1, little(27, 3)? + 1)),
+            _ => None,
+        };
+    }
+    if !image.starts_with(b"\xff\xd8") {
+        return None;
+    }
+    // A JPEG is a row of segments, each with its length. The frame's has the size.
+    let mut at = 2;
+    loop {
+        match number(at, 2)? {
+            0xffff => at += 1,
+            0xffc0..=0xffc3 | 0xffc5..=0xffc7 | 0xffc9..=0xffcb | 0xffcd..=0xffcf => {
+                return Some((number(at + 7, 2)?, number(at + 5, 2)?));
+            }
+            0xffc4..=0xfffe => at += 2 + number(at + 2, 2)? as usize,
+            _ => return None,
+        }
+    }
 }
 
 /// Shows the player that is playing, or the current one while it is only paused.
@@ -529,16 +628,23 @@ pub fn serve(app: &Shared, path: &Path) -> Result<(), glib::Error> {
     let address = gio::UnixSocketAddress::new(path);
     listener.add_address(&address, gio::SocketType::Stream, gio::SocketProtocol::Default, glib::Object::NONE)?;
     let app = app.clone();
+    let open = Rc::new(());
     glib::spawn_future_local(async move {
         while let Ok((connection, _)) = listener.accept_future().await {
-            let app = app.clone();
+            // Each connection holds one more, and the listener holds the first.
+            if Rc::strong_count(&open) > CONNECTIONS {
+                eprintln!("refused a connection: {CONNECTIONS} are open");
+                continue;
+            }
+            let (app, open) = (app.clone(), open.clone());
             glib::spawn_future_local(async move {
-                lines(&connection.input_stream(), |line| match serde_json::from_str(line) {
+                lines(&connection.input_stream(), MESSAGE_GAP, |line| match serde_json::from_str(line) {
                     Ok(message) => receive(&app, &connection, &message),
                     Err(error) => eprintln!("ignored a message: {error}"),
                 })
                 .await;
                 app.borrow_mut().bars.retain(|bar| bar != &connection);
+                drop(open);
             });
         }
     });
@@ -546,10 +652,12 @@ pub fn serve(app: &Shared, path: &Path) -> Result<(), glib::Error> {
 }
 
 fn receive(app: &Shared, from: &gio::SocketConnection, message: &Value) {
-    let string = |key: &str| message[key].as_str().unwrap_or_default().to_string();
+    let string = |key: &str| short(message[key].as_str().unwrap_or_default());
     match message["do"].as_str() {
         Some("bar") => {
-            app.borrow_mut().bars.push(from.clone());
+            if !app.borrow().bars.contains(from) {
+                app.borrow_mut().bars.push(from.clone());
+            }
             app::tell_bars(app);
             app.borrow().views.iter().for_each(|view| view.raise());
             app::refresh(app);
@@ -565,6 +673,10 @@ fn receive(app: &Shared, from: &gio::SocketConnection, message: &Value) {
             let id = string("id");
             if id.is_empty() || id == MEDIA {
                 return eprintln!("ignored an activity called {id:?}");
+            }
+            let full = |app: &App| app.activities.len() >= ACTIVITIES && !app.activities.iter().any(|a| a.id == id);
+            if full(&app.borrow()) {
+                return eprintln!("ignored activity {id:?}: {ACTIVITIES} are showing");
             }
             update(app, |app| {
                 app.put(Activity {
@@ -584,7 +696,7 @@ fn receive(app: &Shared, from: &gio::SocketConnection, message: &Value) {
             let views = app.borrow().views.clone();
             views.iter().for_each(|view| view.toggle(app));
         }
-        _ => eprintln!("ignored {message}"),
+        _ => eprintln!("ignored a message that asks for nothing known"),
     }
 }
 
@@ -608,5 +720,66 @@ mod tests {
         assert!(is_player("org.mpris.MediaPlayer2.spotify"));
         assert!(!is_player("org.mpris.MediaPlayer2.playerctld"));
         assert!(!is_player("org.example"));
+    }
+
+    #[test]
+    fn an_endless_line_ends_the_reading() {
+        let hear = |input: Vec<u8>| {
+            let mut heard = vec![];
+            let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(input));
+            let context = glib::MainContext::new();
+            context.with_thread_default(|| context.block_on(lines(&stream, Duration::ZERO, |line| heard.push(line.len())))).unwrap();
+            heard
+        };
+        assert_eq!(hear(b"one\n\nthree\n".to_vec()), [3, 0, 5]);
+        let endless = [b"ok\n".to_vec(), vec![b'x'; 10 * LINE_BYTES], b"\nnever\n".to_vec()].concat();
+        assert_eq!(hear(endless), [2]);
+    }
+
+    #[test]
+    fn covers_come_only_from_the_known_hosts() {
+        assert!(art_host_allowed("https://i.scdn.co/image/ab67"));
+        for url in [
+            "http://i.scdn.co/image/ab67",
+            "https://i.scdn.co",
+            "https://i.scdn.co.example.com/a",
+            "https://i.scdn.co@example.com/a",
+            "https://i.scdn.co:8080/a",
+            "https://example.com/i.scdn.co/",
+            "https://127.0.0.1/a",
+        ] {
+            assert!(!art_host_allowed(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn only_reasonable_pictures_become_covers() {
+        let folder = std::env::temp_dir().join(format!("omarchy-island-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let picture = folder.join("cover.png");
+        Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 600, 300).unwrap().savev(&picture, "png", &[]).unwrap();
+        let cover = decode_art(&read_art(&picture).unwrap()).unwrap();
+        assert_eq!((cover.width(), cover.height()), (224, 112));
+
+        // A small file that decodes to more than ART_PIXELS.
+        Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 17_000, 1_000).unwrap().savev(&picture, "png", &[]).unwrap();
+        assert!(decode_art(&read_art(&picture).unwrap()).is_none());
+        for (kind, header) in [
+            ("jpeg", &b"\xff\xd8\xff\xe0\0\x04ab\xff\xc2\0\x11\x08\x01\x2c\x02\x58"[..]),
+            ("webp", b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a\x58\x02\x2c\x01"),
+            ("webp lossless", b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f\x57\xc2\x4a\0"),
+            ("webp extended", b"RIFF\0\0\0\0WEBPVP8X\0\0\0\0\0\0\0\0\x57\x02\0\x2b\x01\0"),
+        ] {
+            assert_eq!(picture_size(header), Some((600, 300)), "{kind}");
+            assert_eq!(picture_size(&header[..header.len() - 2]), None, "{kind}, cut short");
+        }
+        assert!(decode_art(b"<svg xmlns='http://www.w3.org/2000/svg'/>").is_none());
+        assert!(decode_art(b"").is_none());
+
+        std::fs::File::create(&picture).unwrap().set_len(ART_BYTES as u64 + 1).unwrap();
+        assert!(read_art(&picture).is_none());
+        assert!(read_art(Path::new("/dev/zero")).is_none());
+        assert!(read_art(&folder).is_none());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

@@ -156,7 +156,15 @@ pub fn refresh(app: &Shared) {
 pub fn tell_bars(app: &Shared) {
     let mut app = app.borrow_mut();
     let line = format!("{{\"start\":{},\"end\":{}}}\n", app.room.0, app.room.1);
-    app.bars.retain(|bar| bar.output_stream().write_all(line.as_bytes(), gio::Cancellable::NONE).is_ok());
+    app.bars.retain(|bar| {
+        // Never waits: a bar that stopped reading is let go, and connects again if it is alive.
+        let sent = bar.socket().send_with_blocking(&line, false, gio::Cancellable::NONE);
+        let kept = sent.is_ok_and(|sent| sent == line.len());
+        if !kept {
+            let _ = bar.socket().shutdown(true, true);
+        }
+        kept
+    });
 }
 
 /// Shows `osd` for `milliseconds`, or until `hide_osd` when that is 0.
